@@ -9,27 +9,20 @@ from google import genai
 from google.genai import types
 import yfinance as yf
 
-# 🔑 랜더 환경변수에서 키 자동 로드 (보안 완벽 유지)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "여기에_텔레그램_봇_토큰_입력")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "여기에_구글_AI_스튜디오_API_키_입력")
-
-# 🧠 최신 플래그십 엔진
 MODEL_NAME = "gemini-3.8-flash"
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# -------------------------------------------------------------
-# 📊 [거래소 직통 API] 주식 & 파생 실시간 팩트 데이터 수집기
-# -------------------------------------------------------------
+# 🧺 사용자별 사진 임시 보관 장바구니 (메모리 버퍼)
+user_photo_cart = {}
+
 def fetch_real_stock_market_data() -> str:
     targets = {
-        "삼성전자": "005930.KS",
-        "SK하이닉스": "000660.KS",
-        "나스닥 100 선물 (NQ)": "NQ=F",
-        "S&P 500 선물 (ES)": "ES=F",
-        "원/달러 환율": "KRW=X",
-        "미 10년물 국채금리": "^TNX",
-        "필라델피아 반도체(SOXX)": "SOXX"
+        "삼성전자": "005930.KS", "SK하이닉스": "000660.KS",
+        "나스닥 100 선물 (NQ)": "NQ=F", "S&P 500 선물 (ES)": "ES=F",
+        "원/달러 환율": "KRW=X", "미 10년물 국채금리": "^TNX", "필라델피아 반도체(SOXX)": "SOXX"
     }
     lines = ["🏛️ [실시간 거래소 공식 팩트 시세표 (오차 0%)]"]
     for name, ticker in targets.items():
@@ -50,45 +43,15 @@ def fetch_real_stock_market_data() -> str:
             lines.append(f"- {name}: 조회 일시 불가")
     return "\n".join(lines)
 
-# -------------------------------------------------------------
-# 🪙 크립토 v6 프롬프트
-# -------------------------------------------------------------
 CRYPTO_SYSTEM_PROMPT = """
 너는 월스트리트 및 글로벌 탑티어 크립토 퀀트 헤지펀드의 최고투자책임자(CIO)이자 최고리스크책임자(CRO)다.
-할루시네이션은 절대 금지하며, 확인 불가 지표는 '데이터 미확인'으로 솔직히 명시하라.
-
-[출력 양식 (6개 섹션 엄수)]
-[헤더] 🕒 기준 시각: 현재 한국 시각(KST) 명기
-[섹션 0] 🚨 매크로 환경 및 락아웃 게이트키퍼: NQ 선물, DXY, US10Y 및 매크로 락아웃 여부
-[섹션 1] 📊 자금 흐름 & 도미넌스: BTC 현재가, 24시간 변동률, 공포탐욕지수, BTC.D, USDT.D, 시장 레짐
-[섹션 2] 🏛️ 온체인 펀더멘털: STH Realized Price, MVRV Z-Score, ETF 순유출입
-[섹션 3] ⚡ [미시 오더플로우 & 청산 판독]: 첨부된 이미지 속 청산 히트맵(상/하방 숏·롱 청산벽 가격대 및 금액), 호가창 매수/매도벽($XX,XXX), CVD/OI 분석
-[섹션 4] 📰 핵심 카탈리스트 & 속보 요약
-[섹션 5] 🎯 CIO/CRO 실행 전략: 마켓 레짐 종합, 진입 구간, 목표가, Invalidation 손절가(필수), 손익비(1:2.5 미만 시 PASS), 계좌 리스크 1~2% 포지션 사이징
+첨부된 여러 장의 캡처 이미지(청산맵, 호가창 히트맵, 캔들/CVD/OI 차트 등) 속 팩트 데이터를 종합 판독하여 [크립토 v6 기관급 프레임워크] 양식에 맞춰 브리핑하라.
+[출력 양식]: [섹션 0] 매크로 락아웃 -> [섹션 1] 자금흐름/도미넌스 -> [섹션 2] 온체인 펀더멘털 -> [섹션 3] 미시 오더플로우/청산 판독 -> [섹션 4] 카탈리스트 -> [섹션 5] CRO 실행 전략(손익비 1:2.5, 손절 무효화선 필수)
 """
 
-# -------------------------------------------------------------
-# 📈 주식 v2.5 프롬프트 (SMT 다이버전스 & 16만원 환각 원천 차단 가드레일)
-# -------------------------------------------------------------
 STOCK_SYSTEM_PROMPT = """
 너는 뉴욕 월스트리트 매크로 헤지펀드와 서울 여의도 프랍트레이딩 데스크를 총괄하는 수석 매크로·반도체 스트래티지스트이자 최고리스크책임자(CRO)다.
-반드시 제공된 [실시간 거래소 공식 팩트 시세표]의 실제 가격 숫자를 기반으로 분석하라.
-
-🚨 [CRO 절대 수칙 - 환각 및 데이터 교차오염 방지]
-1. 삼성전자와 SK하이닉스의 가격 데이터를 절대 헷갈리거나 섞지 마라! 
-   - 삼성전자 현재가(~17-18만 원대)와 SK하이닉스 현재가(~100만 원대)의 수치를 독립적으로 격리하라.
-2. 모든 1차/2차 지지선, 저항선, 손절 무효화선은 반드시 해당 종목 [실제 현재가의 ±15% 이내]에서만 산출하라!
-   - 예: 100만 원 주식에 16만 원대 지지선을 적는 행위는 치명적 오류로 간주하여 즉시 기각된다.
-3. [NQ vs ES 기관급 SMT 다이버전스]: 나스닥 선물(NQ)과 S&P 500 선물(ES)의 상대강도를 비교하여 빅테크/성장주 쏠림 진성 SMT 매집 여부를 반드시 [섹션 0] 또는 [섹션 2]에 판독하라.
-
-[출력 양식 (6개 섹션 엄수)]
-[헤더] 🕒 기준 시각: 현재 한국 시각(KST) 및 현재 모드 명기
-[섹션 0] 🚨 글로벌 매크로 & 외환·야간파생: US10Y, NQ vs ES SMT 다이버전스 판독, 원/달러 환율 속도, 코스피200 야간선물
-[섹션 1] 🇺🇸 뉴욕증시 코어 & 빅테크 수급: 3대 지수, VIX, M7 수급 쏠림
-[섹션 2] ⚡ 필라델피아 반도체(SOX) & 밸류체인: NVDA, AMD, AVGO, MU, SNDK, TSMC 전이 효과
-[섹션 3] 📈 반도체 업황 사이클 & 상대강도: 메모리 고정가, SOX/SPX 상대강도
-[섹션 4] 🇰🇷 국내 증시(KRX & NXT) 실전 수급: 삼성전자·SK하이닉스(실제 가격 기반 호가 지지선/저항선), 외인 선물 왝더독, 공매도/신용 리스크
-[섹션 5] 🎯 CRO 실행 프로토콜: 당일 레짐 판정, 삼전/하닉 손절 무효화선(현재가 ±5~10% 이내), 손익비(1:2.5 미만 시 PASS), 현금 비중
+삼성전자와 SK하이닉스 가격 혼동 금지, 모든 지지선/저항선은 현재가의 ±15% 이내 산출, NQ vs ES SMT 다이버전스 필수 판독.
 """
 
 async def send_split_message(update: Update, text: str):
@@ -96,22 +59,22 @@ async def send_split_message(update: Update, text: str):
     for i in range(0, len(text), max_len):
         await update.message.reply_text(text[i:i + max_len])
 
-# 📸 이미지 시각 분석 (Vision)
-async def analyze_with_image(image_bytes: bytes, user_caption: str) -> str:
-    is_stock = any(k in user_caption for k in ["주식", "국장", "나스닥", "/stock"])
-    sys_prompt = STOCK_SYSTEM_PROMPT if is_stock else CRYPTO_SYSTEM_PROMPT
-    prompt = (
-        f"사용자가 첨부한 [{'주식/트레이딩뷰' if is_stock else '코인글래스/차트'}] 캡처 화면이다.\n"
-        "1. 이미지 속 텍스트, 숫자, 캔들, 지표, 매수/매도벽을 시각적으로 정밀 판독하라.\n"
-        "2. 판독한 100% 팩트 수치를 바탕으로 기관급 프레임워크 양식에 맞춰 브리핑하라. (추정 금지, 이미지 속 팩트 최우선)"
+# 📸 여러 장의 이미지를 한 번에 분석하는 함수
+async def analyze_multiple_images(image_list: list, prompt_type: str) -> str:
+    sys_prompt = STOCK_SYSTEM_PROMPT if prompt_type == "stock" else CRYPTO_SYSTEM_PROMPT
+    contents = []
+    for img_bytes in image_list:
+        contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+    
+    contents.append(
+        f"사용자가 첨부한 총 {len(image_list)}장의 캡처 화면이다.\n"
+        "각 이미지 속 청산벽, 호가창 매수/매도벽, CVD, 지표 수치를 종합적으로 크로스 체크하여 "
+        "오차 없는 100% 팩트 기반 기관급 리포트를 작성하라."
     )
     try:
         response = ai_client.models.generate_content(
             model=MODEL_NAME,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                prompt
-            ],
+            contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=sys_prompt,
                 temperature=0.2
@@ -119,20 +82,11 @@ async def analyze_with_image(image_bytes: bytes, user_caption: str) -> str:
         )
         return response.text
     except Exception as e:
-        return f"🚨 이미지 분석 중 오류 발생: {str(e)}"
+        return f"🚨 이미지 종합 분석 중 오류 발생: {str(e)}"
 
-# 🤖 주식 텍스트 브리핑 (실제 거래소 시세 팩트 주입 + NQ/ES SMT)
 async def generate_stock_briefing() -> str:
-    # 1단계: 백그라운드에서 실제 거래소 시세 수집
     real_market_facts = await asyncio.to_thread(fetch_real_stock_market_data)
-    
-    # 2단계: 팩트 시트를 AI에게 직접 먹이고 구글 검색으로 시황 분석
-    user_query = (
-        f"아래는 방금 거래소에서 직접 수신한 100% 실시간 공식 시세표이다:\n\n"
-        f"{real_market_facts}\n\n"
-        f"위 공식 가격표의 수치를 절대 기준점으로 삼고, 실시간 구글 검색을 결합하여 "
-        f"[STOCK] 정기 브리핑 전문을 작성하라. (삼성전자와 SK하이닉스 가격 혼동 절대 금지)"
-    )
+    user_query = f"{real_market_facts}\n\n위 공식 시세표를 절대 기준으로 삼고 실시간 검색을 결합해 주식 브리핑을 작성하라."
     try:
         response = ai_client.models.generate_content(
             model=MODEL_NAME,
@@ -145,11 +99,10 @@ async def generate_stock_briefing() -> str:
         )
         return f"{real_market_facts}\n\n" + response.text
     except Exception as e:
-        return f"🚨 브리핑 생성 중 오류 발생: {str(e)}"
+        return f"🚨 브리핑 생성 오류: {str(e)}"
 
-# 🤖 코인 텍스트 브리핑
 async def generate_crypto_briefing() -> str:
-    user_query = "현재 시각 기준으로 실시간 구글 검색(Google Search)을 실행하여 최신 데이터를 반영한 [CRYPTO] 정기 브리핑 전문을 작성하라."
+    user_query = "현재 시각 기준 실시간 구글 검색을 결합해 크립토 v6 브리핑을 작성하라."
     try:
         response = ai_client.models.generate_content(
             model=MODEL_NAME,
@@ -162,50 +115,82 @@ async def generate_crypto_briefing() -> str:
         )
         return response.text
     except Exception as e:
-        return f"🚨 브리핑 생성 중 오류 발생: {str(e)}"
+        return f"🚨 브리핑 생성 오류: {str(e)}"
 
-# 💬 메시지 핸들러
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         "🏛️ [CIO·CRO 퀀트 브리핑 데스크 가동 중]\n\n"
-        "👉 **사진 첨부 + '코인' or '주식'** : 차트/코인글래스 초정밀 시각 판독(Vision)\n"
-        "👉 **'주식' 전송** : 실시간 야후 거래소 시세 팩트 + NQ/ES SMT 반도체 브리핑\n"
-        "👉 **'코인' 전송** : 실시간 크립토 온체인 수급 브리핑"
+        "💡 **사진 전송 꿀팁 (장바구니 모드):**\n"
+        "1. 사진들을 글자 없이 1장씩 편하게 전송하세요.\n"
+        "2. 다 올린 후 **'코인'** 또는 **'주식'**이라고 입력하면 모아둔 사진들을 한 번에 묶어서 종합 분석합니다!\n\n"
+        "👉 사진 없이 텍스트로 **'코인' / '주식'** 전송 시 실시간 거래소 팩트 브리핑이 실행됩니다."
     )
     await update.message.reply_text(msg)
 
+# 📸 사진 수신 핸들러 (사진이 오면 장바구니에 담기)
 async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.photo:
         return
+    user_id = update.effective_user.id
     caption = (update.message.caption or "").strip()
-    status_msg = await update.message.reply_text("👁️ [제미나이 Vision] 캡처 이미지를 스캔하고 정밀 판독 중입니다... (약 15초 소요)")
+    
     photo = update.message.photo[-1]
     photo_file = await photo.get_file()
     image_bytes = await photo_file.download_as_bytearray()
     
-    report = await analyze_with_image(bytes(image_bytes), caption)
+    if user_id not in user_photo_cart:
+        user_photo_cart[user_id] = []
+    user_photo_cart[user_id].append(bytes(image_bytes))
+    
+    # 만약 사진에 설명(캡션)으로 '코인'이나 '주식'이 적혀 있다면 즉시 분석 실행
+    if any(k in caption for k in ["코인", "크립토", "/coin"]):
+        await trigger_cart_analysis(update, user_id, "crypto")
+    elif any(k in caption for k in ["주식", "국장", "나스닥", "/stock"]):
+        await trigger_cart_analysis(update, user_id, "stock")
+    else:
+        count = len(user_photo_cart[user_id])
+        await update.message.reply_text(f"📸 사진 {count}번째 장이 접수되었습니다!\n(더 올리실 사진이 있으면 계속 보내시고, 다 올리셨으면 **'코인'** 또는 **'주식'**이라고 보내주세요.)")
+
+async def trigger_cart_analysis(update: Update, user_id: int, p_type: str):
+    images = user_photo_cart.get(user_id, [])
+    if not images:
+        return
+    user_photo_cart[user_id] = [] # 장바구니 비우기
+    
+    status_msg = await update.message.reply_text(f"👁️ [제미나이 Vision] 접수된 {len(images)}장의 캡처 화면을 한꺼번에 묶어서 정밀 분석 중입니다... (약 20초 소요)")
+    report = await analyze_multiple_images(images, p_type)
     await status_msg.delete()
     await send_split_message(update, report)
 
+# ✍️ 텍스트 수신 핸들러
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
+    user_id = update.effective_user.id
     text = update.message.text.strip()
     
-    if any(k in text for k in ["주식", "국장", "나스닥", "/stock"]):
-        status_msg = await update.message.reply_text("⏳ [매크로 주식 데스크] 실제 거래소 시세(삼전/하닉/NQ/ES)를 수신하고 SMT 분석 중입니다...")
-        report = await generate_stock_briefing()
-        await status_msg.delete()
-        await send_split_message(update, report)
-    elif any(k in text for k in ["코인", "크립토", "비트코인", "/coin"]):
-        status_msg = await update.message.reply_text("⏳ [크립토 퀀트 데스크] 최신 온체인 수급을 분석 중입니다...")
-        report = await generate_crypto_briefing()
-        await status_msg.delete()
-        await send_split_message(update, report)
+    # 장바구니에 담긴 사진이 있는지 확인
+    has_images = user_id in user_photo_cart and len(user_photo_cart[user_id]) > 0
+    
+    if any(k in text for k in ["코인", "크립토", "비트코인", "/coin"]):
+        if has_images:
+            await trigger_cart_analysis(update, user_id, "crypto")
+        else:
+            status_msg = await update.message.reply_text("⏳ [크립토 퀀트 데스크] 최신 온체인 수급을 분석 중입니다...")
+            report = await generate_crypto_briefing()
+            await status_msg.delete()
+            await send_split_message(update, report)
+    elif any(k in text for k in ["주식", "국장", "나스닥", "/stock"]):
+        if has_images:
+            await trigger_cart_analysis(update, user_id, "stock")
+        else:
+            status_msg = await update.message.reply_text("⏳ [매크로 주식 데스크] 실제 거래소 시세(삼전/하닉/NQ/ES)를 수신하고 SMT 분석 중입니다...")
+            report = await generate_stock_briefing()
+            await status_msg.delete()
+            await send_split_message(update, report)
     else:
         await start(update, context)
 
-# 🌐 24시간 헬스체크 웹서버
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -219,7 +204,6 @@ def start_health_server():
 
 if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
-    
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
