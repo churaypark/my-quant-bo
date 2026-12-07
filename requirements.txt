@@ -1,3 +1,7 @@
 python-telegram-bot
 google-genai
 yfinance
+python-telegram-bot
+google-genai
+yfinance
+requests
