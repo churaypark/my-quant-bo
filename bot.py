@@ -27,7 +27,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("QuantBriefingBotV8_1")
+logger = logging.getLogger("QuantBriefingBotV8_2")
 
 
 def require_env(name: str) -> str:
@@ -41,7 +41,7 @@ TELEGRAM_BOT_TOKEN = require_env("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = require_env("GEMINI_API_KEY")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-3.8-flash").strip()
 
-# 🔒 허용된 텔레그램 사용자 ID 화이트리스트 (쉼표 구분, 예: "123456789,987654321")
+# 🔒 허용된 텔레그램 사용자 ID 화이트리스트 (쉼표 구분)
 _raw_allowed = (os.getenv("ALLOWED_USER_IDS") or "").strip()
 ALLOWED_USER_IDS: set[int] = set()
 for _tok in _raw_allowed.split(","):
@@ -58,19 +58,17 @@ COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "45"))
 CART_TTL_SECONDS = 900                  # 15분
 MAX_CART_PHOTOS = 10                    # 장바구니 최대 장수
 MAX_IMAGE_BYTES = 10 * 1024 * 1024      # 1장당 최대 10MB
-MAX_CART_TOTAL_BYTES = 16 * 1024 * 1024 # 장바구니 합산 최대 16MB (Gemini API 20MB 한도 방어)
+MAX_CART_TOTAL_BYTES = 16 * 1024 * 1024 # 합산 최대 16MB
 ALBUM_DEBOUNCE_SECONDS = 1.8
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# 🧺 사진 장바구니: {user_id: [(timestamp, bytes, mime_type), ...]}
 user_photo_cart: dict[int, list[tuple[float, bytes, str]]] = {}
 user_locks: dict[int, asyncio.Lock] = {}
 user_last_call: dict[int, float] = {}
 album_tasks: dict[tuple[int, str], asyncio.Task] = {}
 album_meta: dict[tuple[int, str], dict] = {}
 
-# 스레드 안전 HTTP 세션 (스레드별 격리)
 _thread_local = threading.local()
 
 
@@ -78,7 +76,7 @@ def get_http_session() -> requests.Session:
     sess = getattr(_thread_local, "session", None)
     if sess is None:
         sess = requests.Session()
-        sess.headers.update({"User-Agent": "QuantBriefingBot/8.1"})
+        sess.headers.update({"User-Agent": "QuantBriefingBot/8.2"})
         _thread_local.session = sess
     return sess
 
@@ -132,7 +130,6 @@ def build_gen_config(
     model_id: str, sys_prompt: str, use_search: bool = True
 ) -> types.GenerateContentConfig:
     tools_list = [types.Tool(google_search=types.GoogleSearch())] if use_search else None
-    # Gemini 4 계열 및 3.8 Flash는 공식 규격에 따라 thinking_level 사용 (temperature 미지정)
     if model_id.startswith("gemini-4-") or model_id == "gemini-3.8-flash":
         return types.GenerateContentConfig(
             system_instruction=sys_prompt,
@@ -147,7 +144,7 @@ def build_gen_config(
 
 
 # -------------------------------------------------------------
-# 📊 병렬 야후 파이낸스 조회 헬퍼 (속도 5~8배 단축 + 단건 실패 격리)
+# 📊 병렬 야후 파이낸스 조회 헬퍼
 # -------------------------------------------------------------
 def fetch_yf_quote(ticker: str) -> tuple[float, float, float] | None:
     try:
@@ -201,7 +198,7 @@ def format_macro_lines(quotes: dict[str, tuple[float, float, float] | None]) -> 
 
 
 # -------------------------------------------------------------
-# 📈 [주식 직통 API] 병렬 시세 + 환율 속도 + ^SOX/SOXX 수집기
+# 📈 [주식 직통 API] 야후 파이낸스 공식 시세 & 환율 속도 & ^SOX/SOXX
 # -------------------------------------------------------------
 def fetch_real_stock_market_data() -> str:
     all_tickers = [
@@ -258,7 +255,7 @@ def fetch_real_stock_market_data() -> str:
 
 
 # -------------------------------------------------------------
-# 🪙 [코인 직통 API] 매크로 + OKX + Hyperliquid + CoinGecko + F&G 병렬 수집
+# 🪙 [코인 직통 API] CoinGecko + CoinPaprika 자동백업 + OKX + Hyperliquid
 # -------------------------------------------------------------
 def _fetch_fng() -> str:
     try:
@@ -270,22 +267,60 @@ def _fetch_fng() -> str:
         return "• 공포·탐욕 지수: 데이터 미확인(조회 지연)"
 
 
-def _fetch_coingecko_global() -> str:
+def _get_global_cap_data() -> tuple[str, float, float, float, float, float | None]:
+    """
+    1순위 CoinGecko 시도 -> 공용 IP 제한(429/KeyError) 시 CoinPaprika 자동 대체.
+    반환: (소스명, TOTAL_조USD, TOTAL2_조USD, 24h변동률, BTC.D, ETH.D 또는 None)
+    """
+    sess = get_http_session()
+
+    # 1순위: CoinGecko
     try:
-        sess = get_http_session()
-        cg = sess.get("https://api.coingecko.com/api/v3/global", timeout=5).json()["data"]
-        btc_d = float(cg["market_cap_percentage"]["btc"])
-        eth_d = float(cg["market_cap_percentage"]["eth"])
-        mcap_t = float(cg["total_market_cap"]["usd"]) / 1e12
-        total2_t = mcap_t * (100.0 - btc_d) / 100.0
-        mcap_chg = float(cg["market_cap_change_percentage_24h_usd"])
+        r = sess.get("https://api.coingecko.com/api/v3/global", timeout=4)
+        if r.status_code == 200:
+            payload = r.json()
+            if isinstance(payload, dict) and "data" in payload:
+                cg = payload["data"]
+                btc_d = float(cg["market_cap_percentage"]["btc"])
+                eth_d = float(cg["market_cap_percentage"]["eth"])
+                mcap_t = float(cg["total_market_cap"]["usd"]) / 1e12
+                total2_t = mcap_t * (100.0 - btc_d) / 100.0
+                mcap_chg = float(cg["market_cap_change_percentage_24h_usd"])
+                return "CoinGecko", mcap_t, total2_t, mcap_chg, btc_d, eth_d
+    except Exception as e:
+        logger.info("CoinGecko 1차 실패, CoinPaprika로 우회합니다: %s", e)
+
+    # 2순위: CoinPaprika (클라우드 IP 차단 없음)
+    cp = sess.get("https://api.coinpaprika.com/v1/global", timeout=5).json()
+    mcap_usd = float(cp["market_cap_usd"])
+    mcap_t = mcap_usd / 1e12
+    btc_d = float(cp["bitcoin_dominance_percentage"])
+    total2_t = mcap_t * (100.0 - btc_d) / 100.0
+    mcap_chg = float(cp["market_cap_change_24h"])
+
+    eth_d = None
+    try:
+        eth_tk = sess.get("https://api.coinpaprika.com/v1/tickers/eth-ethereum", timeout=4).json()
+        eth_mcap = float(eth_tk["quotes"]["USD"]["market_cap"])
+        if mcap_usd > 0:
+            eth_d = (eth_mcap / mcap_usd) * 100.0
+    except Exception:
+        pass
+
+    return "CoinPaprika", mcap_t, total2_t, mcap_chg, btc_d, eth_d
+
+
+def _fetch_global_cap_line() -> str:
+    try:
+        src, mcap_t, total2_t, mcap_chg, btc_d, eth_d = _get_global_cap_data()
+        eth_str = f" / ETH.D: {eth_d:.2f}%" if eth_d is not None else ""
         return (
-            f"• TOTAL(전체 시총): ${mcap_t:.3f}조 (24h: {mcap_chg:+.2f}%) | "
-            f"TOTAL2(알트 시총): ${total2_t:.3f}조 | BTC.D: {btc_d:.2f}% / ETH.D: {eth_d:.2f}%"
+            f"• [{src}] TOTAL(전체 시총): ${mcap_t:.3f}조 (24h: {mcap_chg:+.2f}%) | "
+            f"TOTAL2(알트 시총): ${total2_t:.3f}조 | BTC.D: {btc_d:.2f}%{eth_str}"
         )
     except Exception as e:
-        logger.warning("CoinGecko 조회 실패: %s", e)
-        return "• 시총 및 도미넌스(CoinGecko): 데이터 미확인(조회 지연)"
+        logger.warning("Global 시총(CoinGecko/CoinPaprika) 모두 조회 실패: %s", e)
+        return "• 시총 및 도미넌스: 데이터 미확인(조회 지연)"
 
 
 def _fetch_okx_coin(coin: str) -> str:
@@ -365,13 +400,13 @@ def fetch_real_crypto_market_data() -> str:
     with ThreadPoolExecutor(max_workers=6) as pool:
         f_macro = pool.submit(fetch_yf_batch, macro_tickers)
         f_fng = pool.submit(_fetch_fng)
-        f_cg = pool.submit(_fetch_coingecko_global)
+        f_cap = pool.submit(_fetch_global_cap_line)
         f_okx = [pool.submit(_fetch_okx_coin, c) for c in ("BTC", "ETH", "SOL")]
         f_hl = pool.submit(_fetch_hyperliquid)
 
         macro_quotes = f_macro.result(timeout=12)
         fng_line = f_fng.result(timeout=8)
-        cg_line = f_cg.result(timeout=8)
+        cap_line = f_cap.result(timeout=10)
         okx_lines = [fut.result(timeout=10) for fut in f_okx]
         hl_lines = f_hl.result(timeout=8)
 
@@ -381,7 +416,7 @@ def fetch_real_crypto_market_data() -> str:
         *format_macro_lines(macro_quotes),
         "[심리 및 거시 시총]",
         fng_line,
-        cg_line,
+        cap_line,
         "[거래소 선물 파생 수급]",
         *okx_lines,
         *hl_lines,
@@ -407,7 +442,12 @@ def check_api_health() -> str:
 
     sess = get_http_session()
     _run("Alternative.me (F&G)", lambda: sess.get("https://api.alternative.me/fng/?limit=1", timeout=5).json()["data"][0]["value"])
-    _run("CoinGecko (Global)", lambda: f"BTC.D {sess.get('https://api.coingecko.com/api/v3/global', timeout=5).json()['data']['market_cap_percentage']['btc']:.2f}%")
+
+    def _check_global_cap() -> str:
+        src, mcap_t, _, _, btc_d, _ = _get_global_cap_data()
+        return f"[{src}] TOTAL ${mcap_t:.2f}T / BTC.D {btc_d:.2f}%"
+
+    _run("Global Cap (CG/Paprika)", _check_global_cap)
     _run("OKX Futures (BTC)", lambda: f"${float(sess.get('https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP', timeout=5).json()['data'][0]['last']):,.1f}")
     _run("Hyperliquid (DEX)", lambda: f"{len(sess.post('https://api.hyperliquid.xyz/info', json={'type': 'metaAndAssetCtxs'}, timeout=5).json()[0]['universe'])} assets")
 
@@ -418,11 +458,11 @@ def check_api_health() -> str:
         return f"{q[0]:,.2f}"
 
     _run("Yahoo Finance (NQ=F)", _check_yf)
-    return f"🩺 [데이터 피드 자가 진단 | {get_kst_now_str()}]\n" + "\n".join(checks)
+    return f"🩺 [데이터 피드 자가 진단 v8.2 | {get_kst_now_str()}]\n" + "\n".join(checks)
 
 
 # -------------------------------------------------------------
-# 📝 시스템 프롬프트 v8.1 (텔레그램 평문 가독성 최적화 포함)
+# 📝 시스템 프롬프트 v8.2
 # -------------------------------------------------------------
 TELEGRAM_PLAIN_STYLE = """
 [텔레그램 출력 서식 규칙 — 반드시 준수]
@@ -588,7 +628,7 @@ def call_gemini_sync(model_id: str, contents, config: types.GenerateContentConfi
 
 
 # -------------------------------------------------------------
-# 🧠 통합 분석 엔진 (다중 Vision + 실시간 API + Google Search)
+# 🧠 통합 분석 엔진
 # -------------------------------------------------------------
 async def analyze_multiple_images(
     image_items: list[tuple[bytes, str]], prompt_type: str, model_id: str
@@ -660,9 +700,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard_access(update):
         return
     msg = (
-        "🏛️ [CIO·CRO 퀀트 브리핑 데스크 v8.1 완전체]\n\n"
+        "🏛️ [CIO·CRO 퀀트 브리핑 데스크 v8.2 완전체]\n\n"
         "📌 기본 고속 브리핑 (3.8 Flash):\n"
-        "👉 코인 : 매크로+파생 API + 온체인 + 🔓주간 락업 해제\n"
+        "👉 코인 : 매크로+파생+시총(CG/파프리카) + 🔓주간 락업 해제\n"
         "👉 주식 : 코스피/삼전/하닉 + 환율속도 + ^SOX + NQ/ES SMT\n\n"
         "🧠 초고지능 엔진 지정 호출:\n"
         "👉 카본 코인 / 카본 주식 (Gemini 4 Carbon)\n"
@@ -672,7 +712,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "▪ 앨범으로 여러 장 묶어 캡션에 '코인'을 달아도 자동 통합 분석\n\n"
         "🛠️ 유틸 명령어:\n"
         "👉 초기화 (/clear) : 장바구니 비우기\n"
-        "👉 상태 (/status) : 거래소·야후 API 연결 자가 진단\n"
+        "👉 상태 (/status) : 5대 API 연결 자가 진단\n"
         "👉 /myid : 본인 텔레그램 ID 확인"
     )
     await update.message.reply_text(msg)
@@ -882,7 +922,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Quant Briefing Bot v8.1 is running 24/7!")
+        self.wfile.write(b"Quant Briefing Bot v8.2 is running 24/7!")
 
     def log_message(self, format, *args):
         return
@@ -912,5 +952,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.Document.IMAGE & not_edited, handle_document_image_message))
     app.add_handler(MessageHandler(filters.TEXT & not_edited, handle_text_message))
 
-    logger.info("🤖 텔레그램 봇 v8.1 가동 완료 (기본 엔진: %s, 허용 ID 수: %d)", DEFAULT_MODEL, len(ALLOWED_USER_IDS))
+    logger.info("🤖 텔레그램 봇 v8.2 가동 완료 (기본 엔진: %s, 허용 ID 수: %d)", DEFAULT_MODEL, len(ALLOWED_USER_IDS))
     app.run_polling()
