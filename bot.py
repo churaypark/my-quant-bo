@@ -27,7 +27,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("QuantBriefingBotV8_2")
+logger = logging.getLogger("QuantBriefingBotV8_3")
 
 
 def require_env(name: str) -> str:
@@ -55,10 +55,10 @@ if not ALLOWED_USER_IDS:
     )
 
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "45"))
-CART_TTL_SECONDS = 900                  # 15분
-MAX_CART_PHOTOS = 10                    # 장바구니 최대 장수
-MAX_IMAGE_BYTES = 10 * 1024 * 1024      # 1장당 최대 10MB
-MAX_CART_TOTAL_BYTES = 16 * 1024 * 1024 # 합산 최대 16MB
+CART_TTL_SECONDS = 900                   # 15분
+MAX_CART_PHOTOS = 10                     # 장바구니 최대 장수
+MAX_IMAGE_BYTES = 10 * 1024 * 1024       # 1장당 최대 10MB
+MAX_CART_TOTAL_BYTES = 16 * 1024 * 1024  # 합산 최대 16MB
 ALBUM_DEBOUNCE_SECONDS = 1.8
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
@@ -76,7 +76,7 @@ def get_http_session() -> requests.Session:
     sess = getattr(_thread_local, "session", None)
     if sess is None:
         sess = requests.Session()
-        sess.headers.update({"User-Agent": "QuantBriefingBot/8.2"})
+        sess.headers.update({"User-Agent": "QuantBriefingBot/8.3"})
         _thread_local.session = sess
     return sess
 
@@ -255,7 +255,7 @@ def fetch_real_stock_market_data() -> str:
 
 
 # -------------------------------------------------------------
-# 🪙 [코인 직통 API] CoinGecko + CoinPaprika 자동백업 + OKX + Hyperliquid
+# 🪙 [코인 직통 API v8.3] CG/Paprika + OKX(OI변화/고래/미니CVD) + Hyperliquid
 # -------------------------------------------------------------
 def _fetch_fng() -> str:
     try:
@@ -274,7 +274,6 @@ def _get_global_cap_data() -> tuple[str, float, float, float, float, float | Non
     """
     sess = get_http_session()
 
-    # 1순위: CoinGecko
     try:
         r = sess.get("https://api.coingecko.com/api/v3/global", timeout=4)
         if r.status_code == 200:
@@ -290,7 +289,6 @@ def _get_global_cap_data() -> tuple[str, float, float, float, float, float | Non
     except Exception as e:
         logger.info("CoinGecko 1차 실패, CoinPaprika로 우회합니다: %s", e)
 
-    # 2순위: CoinPaprika (클라우드 IP 차단 없음)
     cp = sess.get("https://api.coinpaprika.com/v1/global", timeout=5).json()
     mcap_usd = float(cp["market_cap_usd"])
     mcap_t = mcap_usd / 1e12
@@ -323,11 +321,23 @@ def _fetch_global_cap_line() -> str:
         return "• 시총 및 도미넌스: 데이터 미확인(조회 지연)"
 
 
+def _calc_pct_change(cur: float, prev: float) -> float | None:
+    if prev <= 0:
+        return None
+    return ((cur - prev) / prev) * 100.0
+
+
+def _fmt_signed_millions(val_usd: float) -> str:
+    m = val_usd / 1e6
+    sign = "+" if m >= 0 else "-"
+    return f"{sign}${abs(m):.2f}M"
+
+
 def _fetch_okx_coin(coin: str) -> str:
     sess = get_http_session()
     inst = f"{coin}-USDT-SWAP"
-    parts = []
-    last_p = None
+    parts: list[str] = []
+    last_p: float | None = None
 
     try:
         tk = sess.get(f"https://www.okx.com/api/v5/market/ticker?instId={inst}", timeout=5).json()["data"][0]
@@ -338,15 +348,37 @@ def _fetch_okx_coin(coin: str) -> str:
     except Exception:
         parts.append("시세 미확인")
 
+    oi_delta_str = ""
+    try:
+        oi_hist = sess.get(
+            f"https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId={inst}&period=1H&limit=25",
+            timeout=5,
+        ).json().get("data", [])
+        if oi_hist:
+            cur_oi_ccy = float(oi_hist[0][2])
+            deltas = []
+            if len(oi_hist) > 4:
+                pct_4h = _calc_pct_change(cur_oi_ccy, float(oi_hist[4][2]))
+                if pct_4h is not None:
+                    deltas.append(f"4h {pct_4h:+.2f}%")
+            if len(oi_hist) > 1:
+                pct_24h = _calc_pct_change(cur_oi_ccy, float(oi_hist[-1][2]))
+                if pct_24h is not None:
+                    deltas.append(f"24h {pct_24h:+.2f}%")
+            if deltas:
+                oi_delta_str = ", " + ", ".join(deltas)
+    except Exception:
+        pass
+
     try:
         oi_res = sess.get(
             f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={inst}", timeout=5
         ).json()["data"][0]
         oi_coin = float(oi_res["oiCcy"])
         if last_p:
-            parts.append(f"OI: {oi_coin:,.0f} {coin} (${(oi_coin * last_p) / 1e8:.2f}억)")
+            parts.append(f"OI: {oi_coin:,.0f} {coin} (${(oi_coin * last_p) / 1e8:.2f}억{oi_delta_str})")
         else:
-            parts.append(f"OI: {oi_coin:,.0f} {coin}")
+            parts.append(f"OI: {oi_coin:,.0f} {coin}{oi_delta_str}")
     except Exception:
         parts.append("OI 미확인")
 
@@ -358,17 +390,56 @@ def _fetch_okx_coin(coin: str) -> str:
     except Exception:
         parts.append("펀딩비 미확인")
 
+    ls_bits: list[str] = []
     if coin in ("BTC", "ETH"):
         try:
             ls_res = sess.get(
                 f"https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy={coin}&period=1H",
                 timeout=5,
             ).json()["data"][0]
-            parts.append(f"롱/숏비: {float(ls_res[1]):.2f}:1")
+            ls_bits.append(f"개인계좌: {float(ls_res[1]):.2f}:1")
         except Exception:
-            parts.append("롱/숏비 미확인")
+            pass
 
-    return f"• [OKX 선물 {coin}] " + " | ".join(parts)
+    try:
+        whale_res = sess.get(
+            f"https://www.okx.com/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader?instId={inst}&period=1H&limit=1",
+            timeout=5,
+        ).json()["data"][0]
+        ls_bits.append(f"고래포지션(Top5%): {float(whale_res[1]):.2f}:1")
+    except Exception:
+        pass
+
+    parts.append(" / ".join(ls_bits) if ls_bits else "롱/숏비 미확인")
+
+    cvd_bits: list[str] = []
+    try:
+        fut_bars = sess.get(
+            f"https://www.okx.com/api/v5/rubik/stat/taker-volume-contract?instId={inst}&period=1H&unit=2&limit=4",
+            timeout=5,
+        ).json().get("data", [])
+        if fut_bars:
+            fut_net_usd = sum(float(b[2]) - float(b[1]) for b in fut_bars[:4])
+            cvd_bits.append(f"선물 {_fmt_signed_millions(fut_net_usd)}")
+    except Exception:
+        pass
+
+    if last_p:
+        try:
+            spot_bars = sess.get(
+                f"https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy={coin}&instType=SPOT&period=1H",
+                timeout=5,
+            ).json().get("data", [])
+            if spot_bars:
+                spot_net_coins = sum(float(b[2]) - float(b[1]) for b in spot_bars[:4])
+                cvd_bits.append(f"현물 {_fmt_signed_millions(spot_net_coins * last_p)}")
+        except Exception:
+            pass
+
+    if cvd_bits:
+        parts.append("4h테이커델타(" + " / ".join(cvd_bits) + ")")
+
+    return f"• [OKX {coin}] " + " | ".join(parts)
 
 
 def _fetch_hyperliquid() -> list[str]:
@@ -407,17 +478,17 @@ def fetch_real_crypto_market_data() -> str:
         macro_quotes = f_macro.result(timeout=12)
         fng_line = f_fng.result(timeout=8)
         cap_line = f_cap.result(timeout=10)
-        okx_lines = [fut.result(timeout=10) for fut in f_okx]
+        okx_lines = [fut.result(timeout=12) for fut in f_okx]
         hl_lines = f_hl.result(timeout=8)
 
     lines = [
-        f"🪙 [실시간 암호화폐·매크로 공식 팩트 시세표 | {get_kst_now_str()}]",
+        f"🪙 [실시간 암호화폐·매크로 공식 팩트 시세표 v8.3 | {get_kst_now_str()}]",
         "[글로벌 매크로]",
         *format_macro_lines(macro_quotes),
         "[심리 및 거시 시총]",
         fng_line,
         cap_line,
-        "[거래소 선물 파생 수급]",
+        "[거래소 선물 파생 · 고래 · 테이커 델타 수급]",
         *okx_lines,
         *hl_lines,
     ]
@@ -458,11 +529,11 @@ def check_api_health() -> str:
         return f"{q[0]:,.2f}"
 
     _run("Yahoo Finance (NQ=F)", _check_yf)
-    return f"🩺 [데이터 피드 자가 진단 v8.2 | {get_kst_now_str()}]\n" + "\n".join(checks)
+    return f"🩺 [데이터 피드 자가 진단 v8.3 | {get_kst_now_str()}]\n" + "\n".join(checks)
 
 
 # -------------------------------------------------------------
-# 📝 시스템 프롬프트 v8.2
+# 📝 시스템 프롬프트 v8.3
 # -------------------------------------------------------------
 TELEGRAM_PLAIN_STYLE = """
 [텔레그램 출력 서식 규칙 — 반드시 준수]
@@ -479,11 +550,15 @@ CRYPTO_SYSTEM_PROMPT = TELEGRAM_PLAIN_STYLE + """
    • 제공된 [실시간 공식 팩트 시세표], 사용자가 첨부한 [캡처 이미지], [Google Search]로 확인되지 않은 수치는 절대 지어내지 말고 반드시 '데이터 미확인'으로 표기하라.
    • 이미지가 첨부되지 않았다면 청산맵 달러 수치나 호가벽 금액을 절대 추정하지 말고 '캡처 미첨부'로 명시하라.
 2. 사용자 캡처 최우선 판독:
-   • 사용자가 코인글래스 등 차트/호가창 히트맵/청산맵/온체인 캡처를 첨부한 경우, 이미지 속 최대 매수/매도벽 금액, ±1~2% 오더북 불균형, 청산 클러스터, OI, CVD, 펀딩비, 온체인 수치를 1원 단위까지 최우선 팩트로 판독해 [섹션 2]·[섹션 3]에 100% 반영하라.
+   • 사용자가 코인글래스 등 차트/호가창 히트맵/청산맵/온체인/롱숏비율 캡처를 첨부한 경우, 이미지 속 최대 매수/매도벽 금액, ±1~2% 오더북 불균형, 청산 클러스터, OI, CVD, 펀딩비, 거래소별 개인 vs 고래 포지션비, 온체인 수치를 최우선 팩트로 판독해 [섹션 2]·[섹션 3]에 100% 반영하라.
 3. 타임프레임 엄격 분리:
-   • 거시/일간 지표(MVRV, STH Realized Price, SOPR, HODL Waves, 현물 ETF 수급, 스테이블코인 시총)는 '환경 필터(Regime Filter)'로만 쓰고, 단기 매매 진입 트리거로 단독 오용하지 마라. 진입 타점은 3~4시간 미시 수급(CVD, OI, 호가창 두께, 청산맵, 옵션 DVOL)으로만 잡는다.
-4. 데이터 맹신 경계:
-   • 청산맵(Liquidation Heatmap)은 마켓메이커(MM)가 역이용하는 '추정치'임을 전제로 해석하고, 거래소 Netflow는 내부 지갑/커스터디 이동 노이즈 가능성을 항상 염두에 두라.
+   • 거시/일간 지표(MVRV, STH Realized Price, SOPR, HODL Waves, 현물 ETF 수급, 스테이블코인 시총)는 '환경 필터(Regime Filter)'로만 쓰고, 단기 매매 진입 트리거로 단독 오용하지 마라. 진입 타점은 3~4시간 미시 수급(OI 변화율, CVD/테이커 델타, 호가창 두께, 청산맵, 옵션 DVOL)으로만 잡는다.
+4. 파생·오더플로우 정밀 판독 및 CRO 가드레일:
+   • [가격×OI 4분면] 가격▲+OI▲(롱 빌드업), 가격▼+OI▲(숏 빌드업), 가격▼+OI▼(롱 청산·해소), 가격▲+OI▼(숏 커버링 — 신규 롱 유입 미확인 시 일시적 데드캣 반등 경계). 단, OI 단독 해석은 금지하며 추세·거래량을 교차 검증하라.
+   • [머릿수 vs 돈의 무게 역괴리] 개인 계좌비(머릿수)와 고래 포지션비(Top 5%)·펀딩비·OI(자본 무게)가 엇갈릴 때 스마트머니 방향을 우선 추적하라. 직전 저점 스윕(SSL)·OI 급감 후 개인 계좌비는 하락하는데 OI·고래 포지션비가 급반등하면 고래 유동성 흡수 매집으로 판독하라.
+   • [CVD 2중 분기 & 희망 회로 차단] (a) 가격▲ + 선물 CVD/테이커델타▲ + 현물 CVD/테이커델타▼는 레버리지 주도 허수 반등(약세 다이버전스)으로 경계한다. (b) 가격 저점 방어(HL) + CVD▼를 '세력 지정가 매수 흡수'로 인정하는 것은 캡처로 실제 하단 지정가 매수벽(Depth) 지지가 확인된 경우에만 허용하며, 호가벽 미확인 시에는 보수적으로 현물 매도·약세 다이버전스를 우선 경계하라.
+   • [SMT 양면 점검] 정상관(BTC vs ETH/SOL)뿐 아니라 시세표의 DXY를 활용한 역상관(BTC vs DXY, 같은 방향 기울기 시 반전 경고)도 함께 점검하되, 박스권 횡보장에서는 SMT 단독 추세를 단정하지 마라.
+   • [데이터 맹신 경계] 청산맵은 마켓메이커(MM)가 역이용하는 '추정치'이며, 거래소 Netflow는 내부 지갑/커스터디 이동 노이즈 가능성을 항상 염두에 두라.
 5. 매크로 락아웃 (Event Lockout):
    • FOMC, CPI, 비농업고용(NFP), PCE 등 1티어 매크로 발표 전후 2시간 이내라면 모든 기술적/수급 시그널을 무효화하고 무조건 [🚨매크로 락아웃(신규 진입 전면 금지)]를 선언하라.
 6. 리스크 및 손익비 강제:
@@ -493,13 +568,13 @@ CRYPTO_SYSTEM_PROMPT = TELEGRAM_PLAIN_STYLE + """
 [출력 양식 (6개 섹션 엄수)]
 [헤더] 🕒 기준 시각(KST) | 구동 엔진 | 캡처 첨부 여부
 [섹션 0] 🚨 매크로 환경 및 락아웃 게이트키퍼: NQ·ES 선물, DXY, US10Y, 향후 12시간 1티어 매크로 일정 점검 ➔ [정상 운용 가능 / 변동성 주의 / 🚨매크로 락아웃] 판정
-[섹션 1] 📊 자금 흐름 & 도미넌스: BTC/ETH/SOL 시세 및 24h 등락, 공포탐욕지수, TOTAL·TOTAL2·BTC.D·ETH.D 자금 이동 ➔ 시장 레짐 판정
+[섹션 1] 📊 자금 흐름, 도미넌스 & SMT: BTC/ETH/SOL 시세 및 24h 등락, 공포탐욕지수, TOTAL·TOTAL2·BTC.D·ETH.D 자금 이동, 정상관(BTC vs ETH/SOL) 및 역상관(BTC vs DXY) SMT 1차 점검 ➔ 시장 레짐 판정
 [섹션 2] 🏛️ [거시/일간 필터] 온체인·ETF & 🔓 주간 대형 락업 해제 경보:
   ▪ 미국 현물 ETF 최근 순유출입(기준일 표기), STH Realized Price / MVRV / 스테이블코인 시총(확인 가능 범위 내)
   ▪ 🔓 향후 7일 내 주요 코인 대형 락업 해제(유통량 1% 이상 또는 $10M 이상): 종목명, 해제일, 규모/비중, CRO 매도압력 판정 (미확인 시 '데이터 미확인' 표기)
 [섹션 3] ⚡ [미시 타점] 오더플로우, 파생 & 유동성 분석:
-  ▪ OKX & Hyperliquid 실시간 OI, 펀딩비, 롱/숏 비율 괴리
-  ▪ 옵션 DVOL/변동성, 선물 vs 현물 CVD, ±1~2% 호가창 매수/매도벽 두께(Depth), 상/하방 청산 클러스터, BTC vs ETH/SOL SMT 다이버전스 (캡처 첨부 시 100% 팩트 판독, 미첨부 항목은 '캡처/데이터 미확인' 표기)
+  ▪ OKX(4h/24h OI 변화율 기반 가격×OI 4분면, 개인 계좌비 vs Top5% 고래 포지션비 역괴리, 4h 선물 vs 현물 테이커 델타) & Hyperliquid 실시간 OI·펀딩비
+  ▪ 옵션 DVOL/변동성, 선물 vs 현물 CVD(2중 분기 및 호가벽 교차검증), ±1~2% 호가창 매수/매도벽 두께(Depth), 상/하방 청산 클러스터 (캡처 첨부 시 100% 팩트 판독, 미첨부 항목은 '캡처/데이터 미확인' 표기)
 [섹션 4] 📰 핵심 카탈리스트 & 속보 (3~5개, 보도 시점 명기)
 [섹션 5] 🎯 CIO/CRO 종합 진단 및 리스크 통제 집행 전략:
   ▪ 마켓 뷰 요약 및 액션 플랜 [롱 셋업 / 숏 셋업 / 관망(PASS)]
@@ -646,7 +721,7 @@ async def analyze_multiple_images(
     contents.append(
         f"현재 정확한 한국 시각: {get_kst_now_str()} | 구동 엔진: {model_id} | 첨부 캡처: {len(image_items)}장\n"
         f"{real_facts}\n\n"
-        f"사용자가 첨부한 총 {len(image_items)}장의 캡처 화면(청산 히트맵, 호가창 매수/매도벽, CVD/차트, 온체인 등)을 "
+        f"사용자가 첨부한 총 {len(image_items)}장의 캡처 화면(청산 히트맵, 호가창 매수/매도벽, CVD/차트, 롱숏비율, 온체인 등)을 "
         f"최우선 팩트로 정밀 시각 판독하고, 위 공식 시세표 및 Google Search 결과와 결합하여 6개 섹션 리포트를 작성하라. "
         f"확인되지 않은 수치는 절대 지어내지 말고 '데이터 미확인'으로 표기하라."
     )
@@ -668,7 +743,7 @@ async def generate_text_briefing(prompt_type: str, model_id: str) -> str:
     extra_req = (
         "삼성전자와 SK하이닉스 가격 혼동 절대 금지, 모든 지지/저항/손절가 현재가 ±15% 이내 검산, NQ vs ES SMT 다이버전스 필수 판독."
         if is_stock
-        else "캡처가 첨부되지 않았으므로 청산맵/호가벽 세부 달러액은 '캡처 미첨부'로 표기하고, 향후 7일 대형 락업 해제·ETF 수급·12시간 매크로 일정을 Google Search로 확인해 반영하라."
+        else "캡처가 첨부되지 않았으므로 청산맵/호가벽 세부 달러액은 '캡처 미첨부'로 표기하고, 시세표의 4h/24h OI 변화율·고래 포지션비·4h 선물/현물 테이커 델타·DXY와 향후 7일 대형 락업 해제·ETF 수급·12시간 매크로 일정을 결합해 반영하라."
     )
     user_query = (
         f"현재 정확한 한국 시각: {get_kst_now_str()} | 구동 엔진: {model_id} | 첨부 캡처: 없음\n"
@@ -700,9 +775,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard_access(update):
         return
     msg = (
-        "🏛️ [CIO·CRO 퀀트 브리핑 데스크 v8.2 완전체]\n\n"
+        "🏛️ [CIO·CRO 퀀트 브리핑 데스크 v8.3 완전체]\n\n"
         "📌 기본 고속 브리핑 (3.8 Flash):\n"
-        "👉 코인 : 매크로+파생+시총(CG/파프리카) + 🔓주간 락업 해제\n"
+        "👉 코인 : 매크로+OI변화+고래(Top5%)+미니CVD+시총 + 🔓락업 경보\n"
         "👉 주식 : 코스피/삼전/하닉 + 환율속도 + ^SOX + NQ/ES SMT\n\n"
         "🧠 초고지능 엔진 지정 호출:\n"
         "👉 카본 코인 / 카본 주식 (Gemini 4 Carbon)\n"
@@ -894,7 +969,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             if not await guard_cooldown(update, user_id):
                 return
             status_msg = await update.message.reply_text(
-                f"⏳ [{model_id}] 매크로·파생 장부 및 주간 락업 해제 일정을 병렬 수집·분석 중입니다..."
+                f"⏳ [{model_id}] 매크로·OI변화·고래포지션·미니CVD 및 주간 락업 일정을 병렬 수집·분석 중입니다..."
             )
             report = await generate_text_briefing("crypto", model_id)
             await safe_delete(status_msg)
@@ -922,7 +997,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Quant Briefing Bot v8.2 is running 24/7!")
+        self.wfile.write(b"Quant Briefing Bot v8.3 is running 24/7!")
 
     def log_message(self, format, *args):
         return
@@ -952,5 +1027,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.Document.IMAGE & not_edited, handle_document_image_message))
     app.add_handler(MessageHandler(filters.TEXT & not_edited, handle_text_message))
 
-    logger.info("🤖 텔레그램 봇 v8.2 가동 완료 (기본 엔진: %s, 허용 ID 수: %d)", DEFAULT_MODEL, len(ALLOWED_USER_IDS))
+    logger.info("🤖 텔레그램 봇 v8.3 가동 완료 (기본 엔진: %s, 허용 ID 수: %d)", DEFAULT_MODEL, len(ALLOWED_USER_IDS))
     app.run_polling()
